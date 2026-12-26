@@ -15783,4 +15783,5 @@
   <data name="Au_erhalb_der_freigegebenen_Fotoordner_benennt_F_474d54f6" xml:space="preserve"><value>FerrumPix does not rename anything outside the shared photo folders.</value></data>
   <data name="Dieser_Ordner_ist_gesch_tzt_FerrumPix_benennt_ih_34939bc5" xml:space="preserve"><value>This folder is protected. FerrumPix does not rename it.</value></data>
   <data name="0_von_1_Dateien_sind_gesperrt_7dcd9025" xml:space="preserve"><value>{0} of {1} files are locked.</value></data>
+  <data name="Editor_verlassen_35e22667" xml:space="preserve"><value>Exit editor</value></data>
 </root>
