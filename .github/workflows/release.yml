@@ -1,482 +1,149 @@
-# Vorlage. Gehoert ins OEFFENTLICHE Repo nach .github/workflows/release.yml
-#
-# Warum dort und nicht ins private Build-Repo FerrumBuild: Actions-Minuten sind fuer oeffentliche Repos
-# frei, fuer private werden sie gegen das Monatskontingent gerechnet. Ein voller Lauf ueber alle
-# Plattformen ist nicht kurz.
-#
-# EIN LAUF FUER ALLE PAKETE AUSSER MACOS. Eine neue Version wird als Entwurf mit ALLEN Dateien aufgebaut und
-# auf einmal veroeffentlicht (siehe publish-github-release.sh), und dafuer muessen alle Pakete im
-# selben Lauf fertig werden.
-#
-# DER AUFBAU: je ein Job baut (Pakete, MSIX), legt seine Dateien als Artefakt ab, ein Job
-# sammelt sie ein und veroeffentlicht in einem Zug. Faellt ein Bau-Job aus, laeuft nichts
-# danach - ein halber Satz Pakete darf nie ins Release.
-#
-# MACOS IST EIN EIGENER HANDLAUF (macos.yml), danach (Patrick am 2026-10-15). Er baut beide
-# macOS-ZIPs, auf Wunsch vorher LibRaw auf echten Macs, und haengt die ZIPs an das Release
-# DESSELBEN Builds an (publish-github-release.sh --attach). Bis er gelaufen ist, steht eine neue
-# Version ohne macOS-Pakete da; die der vorigen bleiben im archivierten Release.
-#
-# DIE AUR IST EIN EIGENER HANDLAUF (aur.yml), danach und nur auf Ansage. Sie nimmt das normale
-# Linux-ZIP aus dem schon veroeffentlichten Release; dieser Lauf fasst sie nicht an.
-#
-# DER FLATPAK GEHT NICHT MEHR INS RELEASE (Patrick am 2026-10-15): er kommt ueber Flathub. Einen
-# eigenen Lauf fuer ihn gibt es nicht; gebaut wird er lokal mit package.sh flatpak.
-#
-# DIE MSIX GEHT NICHT INS RELEASE. Ein Store-Paket wird unsigniert eingereicht, der Store signiert
-# selbst - und unsigniert laesst Windows es nicht installieren. Es entstehen ZWEI, x64 und ARM64,
-# mit derselben Paketversion; beide stehen als ein Artefakt am Lauf, und Patrick laedt sie von
-# Hand in dieselbe Einreichung im Partner Center. Kein Bundle: nach dem ersten veroeffentlichten
-# Bundle nimmt der Store nur noch Bundles. Ein Lauf mit "msix" oder "alle" baut sie immer,
-# und ohne eingetragene Paketversion bildet package.sh sie aus VERSION (0.9.56-2 ergibt
-# 1.0.9562.0, ab Hauptversion 1 jede Stelle einstellig: 1.0.0-1 ergibt 1.1.1001.0). Scheitert
-# sie, haelt das kein Release auf: "veroeffentlichen" haengt nicht an ihr.
-#
-# SICHERHEIT: Ein oeffentliches Repo kann jeder per Pull Request anstossen. GitHub gibt
-# Fork-Pull-Requests keine Secrets - das ist die schuetzende Regel, und sie faellt, sobald
-# irgendwo `pull_request_target` steht. Das kommt hier deshalb nicht vor.
-#
-# KEIN AUSLOESER PER TAG MEHR, nur der Handstart. Das Veroeffentlichen legt beim Archivieren einer
-# Version selbst einen Tag an (etwa 0.9.50-3); ein Tag-Ausloeser startete daraufhin einen Lauf fuer
-# die ALTE Version, sobald das Skript von Hand mit einem persoenlichen Token laeuft.
-#
-# Benoetigte Secrets im oeffentlichen Repo:
-#   PACKAGING_DEPLOY_KEY  privater SSH-Schluessel, oeffentlicher Teil als Deploy-Key im
-#                         privaten Build-Repo FerrumBuild. Lesen genuegt.
-#   RELEASE_TOKEN         Fine-grained Token NUR fuer dieses Repo, Rechte "Contents" und
-#                         "Workflows" auf Lesen und Schreiben. Ohne ihn nimmt der Lauf den
-#                         eingebauten GITHUB_TOKEN, und der darf keinen Tag auf einen Commit
-#                         setzen, dessen Workflow-Dateien vom Stand auf main abweichen. Genau das
-#                         tun Archivieren und Umhaengen von "latest", sobald sich zwischen zwei
-#                         Versionen ein Workflow geaendert hat (0.9.50: 403 beim Archivieren).
-#
-# Fuer die MSIX als Repository-Variablen (keine Secrets, die Werte stehen in jedem Paket), alle
-# aus dem Partner Center, aus der Identitaet der Anwendung:
-#   MSIX_IDENTITY_NAME           z.B. 12345Bitpainter75.FerrumPix
-#   MSIX_PUBLISHER               z.B. CN=ABCDEF12-3456-7890-ABCD-EF1234567890
-#   MSIX_PUBLISHER_DISPLAY_NAME  der Name, den der Store anzeigt
-#
-# Die Fassungen der Actions gehoeren aktuell gehalten: laeuft eine auf einer abgekuendigten
-# Node-Fassung, warnt GitHub erst und zwingt sie spaeter auf eine neue.
-
 name: Release
 
 on:
   workflow_dispatch:
     inputs:
-      pakete:
-        description: "Welche Pakete? 'alle' baut alles; sonst genau eines. Die AUR laeuft getrennt ueber aur.yml"
+      targets:
+        description: "Which platforms to build ('all' or a single RuntimeIdentifier)"
         type: choice
-        default: alle
+        default: all
         options:
-          - alle
-          - zip
-          - appimage
-          - deb
-          - rpm
-          - winzip
-          - winsetup
-          - armzip
-          - msix
-      paketversion:
-        description: "MSIX-Paketversion, nur zum Ueberschreiben. Leer: aus VERSION gebildet (0.9.56-2 ergibt 1.0.9562.0, 1.0.0-1 ergibt 1.1.1001.0). Sonst vier Zahlen, die letzte 0"
-        type: string
-        required: false
-        default: ""
+          - all
+          - linux-x64
+          - linux-arm64
+          - win-x64
+          - win-arm64
+          - osx-x64
+          - osx-arm64
+      publish_release:
+        description: "Upload built archives to a draft GitHub Release for VERSION"
+        type: boolean
+        default: false
 
-# Releases anlegen und Assets hochladen faellt unter "contents". Ohne diese Zeile darf der
-# eingebaute Token nur lesen, und der erste Upload scheitert mit 403.
 permissions:
   contents: write
 
-env:
-  PAKETE: ${{ inputs.pakete || 'alle' }}
-
 jobs:
-
-  pakete:
-    name: Pakete
-    # FEST auf 24.04, nicht ubuntu-latest: seit dem Wechsel von ubuntu-latest auf 26.04 (ab
-    # 2026-10-19) scheiterte "Werkzeuge" zweimal an der Namensaufloesung von security.ubuntu.com.
-    # Und fuer AppImage, deb und rpm ist die aeltere Basis ohnehin besser: was dort gebaut wird,
-    # verlangt auf dem Zielrechner hoechstens deren glibc (2.39). Gilt fuer alle Ubuntu-Jobs.
+  build:
+    name: Build (${{ matrix.rid }})
     runs-on: ubuntu-24.04
-    if: ${{ inputs.pakete != 'msix' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rid:
+          - linux-x64
+          - linux-arm64
+          - win-x64
+          - win-arm64
+          - osx-x64
+          - osx-arm64
 
     steps:
       - uses: actions/checkout@v7
+        if: ${{ inputs.targets == 'all' || inputs.targets == matrix.rid }}
 
-      - uses: actions/checkout@v7
-        with:
-          repository: Bitpainter75/FerrumBuild
-          path: FerrumBuild
-          ssh-key: ${{ secrets.PACKAGING_DEPLOY_KEY }}
-          sparse-checkout: FerrumPix
+      - name: Check if target is selected
+        id: select
+        run: |
+          if [ "${{ inputs.targets }}" = "all" ] || [ "${{ inputs.targets }}" = "${{ matrix.rid }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      # Die Skripte suchen die Anwendung ab Werk NEBEN FerrumBuild (../../FerrumPix); hier liegt
-      # FerrumBuild im Ordner der Anwendung. GITHUB_WORKSPACE aus der Shell, nicht der Ausdruck
-      # github.workspace: in einem Container-Job zeigt nur die Variable auf den Pfad darin.
-      - name: Ort der Anwendung
-        run: echo "FERRUMPIX_REPO=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-
-      # NICHT auf das vorinstallierte .NET des Runners verlassen: das Projekt steht auf net10.0,
-      # und welche SDKs ein Runner-Abbild mitbringt, aendert sich ohne Vorwarnung.
       - uses: actions/setup-dotnet@v6
+        if: ${{ steps.select.outputs.run == 'true' }}
         with:
           dotnet-version: '10.0.x'
 
-      # Dieser Schritt blieb wiederholt stehen, mal in "apt-get update", mal mitten im
-      # Herunterladen der Pakete - beides an denselben Zeilen: die Laeufer stehen in Azure und
-      # bekommen dessen Ubuntu-Spiegel zuerst vorgesetzt (/etc/apt/apt-mirrors.txt, von
-      # ubuntu.sources als "mirror+file:" gelesen). Klemmt der Spiegel, wartet apt ohne Ende; im
-      # Log sind es die Runden "Ign: azure.archive.ubuntu.com" oder ein "Get:" ohne Fortsetzung.
-      # Die Zeitschranke macht daraus im Wiederholungsfall einen schnellen Fehlschlag statt einer
-      # Haengepartie mitten im Release.
-      - name: Werkzeuge
-        timeout-minutes: 15
+      - name: Read version
+        id: version
+        if: ${{ steps.select.outputs.run == 'true' }}
         run: |
-          # Die Liste mit Azure bleibt als Rueckfall aufgehoben: am 2026-11-11 loesten die Laeufer
-          # archive.ubuntu.com und security.ubuntu.com mehrmals nicht auf, und ohne Azure stand apt
-          # dann ohne erreichbaren Spiegel da (siehe apt_mit_wiederholung unten).
-          [ -f /etc/apt/apt-mirrors.txt ] && sudo cp /etc/apt/apt-mirrors.txt /tmp/apt-mirrors.orig
-          # Herausgeloescht, nicht neu geschrieben: die Datei hat ein eigenes Format (ein Spiegel je
-          # Zeile, dahinter Angaben wie "priority:2"), und das bleibt so unangetastet. Gezaehlt wird
-          # vorher, damit nicht der letzte Spiegel verschwindet - dann stuende apt ganz ohne da.
-          mirrors=/etc/apt/apt-mirrors.txt
-          if [ -f "$mirrors" ]; then
-            alle=$(grep -cE '^[[:space:]]*https?://' "$mirrors" || true)
-            azure=$(grep -cE '^[[:space:]]*https?://[^[:space:]]*azure\.archive\.ubuntu\.com' "$mirrors" || true)
-            if [ "$azure" -gt 0 ] && [ "$alle" -gt "$azure" ]; then
-              sudo sed -i '/azure\.archive\.ubuntu\.com/d' "$mirrors"
-              echo "Spiegelliste ohne Azure:"; cat "$mirrors"
-            else
-              echo "HINWEIS: Spiegelliste unveraendert ($alle Spiegel, davon $azure bei Azure)."
-            fi
-          fi
-          # Timeout wirkt auch auf eine STEHENDE Uebertragung, nicht nur auf den Verbindungsaufbau.
-          # ForceIPv4 ist das zweite gaengige Mittel: die Laeufer bekommen AAAA-Eintraege, ueber die
-          # dann keine Daten fliessen, und apt merkt das von sich aus nicht.
-          printf 'Acquire::Retries "2";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\nAcquire::ForceIPv4 "true";\n' \
-            | sudo tee /etc/apt/apt.conf.d/99-release-timeouts >/dev/null
-          # Bis zu drei Versuche. Scheitert einer, kommt vor dem naechsten die urspruengliche
-          # Spiegelliste samt Azure zurueck: lieber ein Spiegel, der manchmal klemmt (dagegen helfen
-          # die Zeitschranken oben), als keiner, dessen Name sich aufloesen laesst.
-          # Loest die Maschine die Ubuntu-Server gar nicht auf (2026-11-11 vier Laeufe lang, auch den
-          # Azure-Spiegel nicht), geht der naechste Versuch ueber oeffentliche Namensserver. Nur im
-          # Fehlerfall: ein gesunder Lauf bleibt beim Namensdienst des Laeufers.
-          oeffentliches_dns() {
-            sudo mkdir -p /etc/systemd/resolved.conf.d
-            printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=9.9.9.9\nDomains=~.\n' \
-              | sudo tee /etc/systemd/resolved.conf.d/99-release-dns.conf >/dev/null
-            sudo systemctl restart systemd-resolved || true
-            echo "Namensaufloesung jetzt ueber 1.1.1.1 und 8.8.8.8:"; getent hosts archive.ubuntu.com || true
-          }
-          apt_mit_wiederholung() {
-            for versuch in 1 2 3; do
-              if sudo apt-get update && sudo apt-get install -y "$@"; then return 0; fi
-              echo "apt: Versuch $versuch gescheitert"
-              if [ -f /tmp/apt-mirrors.orig ]; then
-                sudo cp /tmp/apt-mirrors.orig /etc/apt/apt-mirrors.txt
-                echo "Spiegelliste wieder mit Azure"
-              fi
-              oeffentliches_dns
-              sleep 20
-            done
-            return 1
-          }
-          apt_mit_wiederholung nsis xz-utils jq rpm zsync desktop-file-utils zip
-
-      - name: Fremdbinaerdateien bereitlegen
-        run: FerrumBuild/FerrumPix/ci/ensure-binaries.sh
-
-      # EIN SCHRITT JE PAKET statt einem einzigen "all". Faellt eines aus, steht es in der
-      # Uebersicht des Laufs mit Namen da, und man sieht, welches Paket wie lange braucht.
-      #
-      # DER PREIS: package.sh ruft `publish` einmal VOR der Modus-Auswahl auf, und AppImage, ZIP,
-      # deb und rpm teilen sich dieses eine Ergebnis. Getrennte Aufrufe bauen es je neu - gemessen
-      # rund 27 Sekunden je Durchgang.
-      #
-      # DIE REIHENFOLGE IST NACH WICHTIGKEIT: Linux-ZIP und AppImage zuerst, dann deb und rpm,
-      # dann Windows, und ganz zuletzt ARM. macOS steht nicht hier, siehe Kopf der Datei.
-      - name: Paket - Linux-ZIP
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'zip' }}
-        run: FerrumBuild/FerrumPix/package.sh zip
-        env:
-          FERRUMPIX_BUILD_BOX: ""     # der Runner ist bereits Ubuntu
-
-      - name: Paket - AppImage
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'appimage' }}
-        run: FerrumBuild/FerrumPix/package.sh appimage
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      - name: Paket - deb
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'deb' }}
-        run: FerrumBuild/FerrumPix/package.sh deb
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      - name: Paket - rpm
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'rpm' }}
-        run: FerrumBuild/FerrumPix/package.sh rpm
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      - name: Paket - Windows-ZIP
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'winzip' }}
-        run: FerrumBuild/FerrumPix/package.sh winzip
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      - name: Paket - Windows-Setup
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'winsetup' }}
-        run: FerrumBuild/FerrumPix/package.sh winsetup
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      - name: Paket - ARM64-ZIPs (linux + win)
-        if: ${{ env.PAKETE == 'alle' || env.PAKETE == 'armzip' }}
-        run: FerrumBuild/FerrumPix/package.sh armzip
-        env:
-          FERRUMPIX_BUILD_BOX: ""
-
-      # Nur die Dateien dieses Builds: sie tragen alle die Buildnummer, dazu die zsync unter dem
-      # alten Namen. Das Hochladen macht erst der letzte Job.
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pakete
-          path: FerrumBuild/FerrumPix/build/FerrumPix*
-          if-no-files-found: error
-          retention-days: 3
-
-  msix-nutzlast:
-    name: MSIX - Nutzlast (Linux)
-    runs-on: ubuntu-24.04
-    # Bei "msix" und "alle" laeuft der Job IMMER; ohne Paketversion bildet package.sh sie aus
-    # VERSION (0.9.56-2 ergibt 1.0.9562.0, 1.0.0-1 ergibt 1.1.1001.0). Frueher baute "alle" sie nur mit eingetragener Nummer,
-    # und die musste man bei jedem Lauf von Hand ausrechnen.
-    if: ${{ inputs.pakete == 'msix' || inputs.pakete == 'alle' }}
-
-    steps:
-      # ZUERST, noch vor dem Auschecken: fehlen die Angaben, steht das Scheitern schon fest.
-      # Die Werte gehen ueber env hinein und nicht direkt in den Skripttext.
-      - name: Angaben aus dem Partner Center vorhanden?
-        env:
-          IDENTITY: ${{ vars.MSIX_IDENTITY_NAME }}
-          HERAUSGEBER: ${{ vars.MSIX_PUBLISHER }}
-          ANZEIGENAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
-        run: |
-          fehlt=""
-          [ -n "$IDENTITY" ]    || fehlt="$fehlt MSIX_IDENTITY_NAME"
-          [ -n "$HERAUSGEBER" ] || fehlt="$fehlt MSIX_PUBLISHER"
-          [ -n "$ANZEIGENAME" ] || fehlt="$fehlt MSIX_PUBLISHER_DISPLAY_NAME"
-          if [ -n "$fehlt" ]; then
-            echo "::error::Es fehlen die Repository-Variablen:$fehlt - einzutragen unter Settings > Secrets and variables > Actions > Variables."
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$version" ]; then
+            echo "::error::VERSION file is empty"
             exit 1
           fi
-          echo "Identitaet:  $IDENTITY"
-          echo "Herausgeber: $HERAUSGEBER"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7
-
-      - uses: actions/checkout@v7
-        with:
-          repository: Bitpainter75/FerrumBuild
-          path: FerrumBuild
-          ssh-key: ${{ secrets.PACKAGING_DEPLOY_KEY }}
-          sparse-checkout: FerrumPix
-
-      # Die Skripte suchen die Anwendung ab Werk NEBEN FerrumBuild (../../FerrumPix); hier liegt
-      # FerrumBuild im Ordner der Anwendung. GITHUB_WORKSPACE aus der Shell, nicht der Ausdruck
-      # github.workspace: in einem Container-Job zeigt nur die Variable auf den Pfad darin.
-      - name: Ort der Anwendung
-        run: echo "FERRUMPIX_REPO=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: '10.0.x'
-
-      # ImageMagick verkleinert das Anwendungssymbol auf die vier Groessen, die der Store verlangt.
-      - name: Werkzeuge
-        timeout-minutes: 15
-        run: |
-          printf 'Acquire::Retries "2";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\nAcquire::ForceIPv4 "true";\n' \
-            | sudo tee /etc/apt/apt.conf.d/99-release-timeouts >/dev/null
-          # Bis zu drei Versuche wie im Job "Pakete": am 2026-11-11 loesten die Laeufer die
-          # Ubuntu-Server mehrmals nicht auf.
-          # Loest die Maschine die Ubuntu-Server gar nicht auf (2026-11-11 vier Laeufe lang, auch den
-          # Azure-Spiegel nicht), geht der naechste Versuch ueber oeffentliche Namensserver. Nur im
-          # Fehlerfall: ein gesunder Lauf bleibt beim Namensdienst des Laeufers.
-          oeffentliches_dns() {
-            sudo mkdir -p /etc/systemd/resolved.conf.d
-            printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=9.9.9.9\nDomains=~.\n' \
-              | sudo tee /etc/systemd/resolved.conf.d/99-release-dns.conf >/dev/null
-            sudo systemctl restart systemd-resolved || true
-            echo "Namensaufloesung jetzt ueber 1.1.1.1 und 8.8.8.8:"; getent hosts archive.ubuntu.com || true
-          }
-          for versuch in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y imagemagick xz-utils; then break; fi
-            echo "apt: Versuch $versuch gescheitert"
-            [ "$versuch" = 3 ] && exit 1
-            oeffentliches_dns
-            sleep 20
-          done
-
-      - name: Fremdbinaerdateien bereitlegen
-        run: FerrumBuild/FerrumPix/ci/ensure-binaries.sh
-
-      - name: Nutzlast anlegen
-        run: FerrumBuild/FerrumPix/package.sh msix
+      - name: Restore & publish
+        if: ${{ steps.select.outputs.run == 'true' }}
         env:
-          FERRUMPIX_BUILD_BOX: ""
-          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
-          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
-          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
-          MSIX_VERSION: ${{ inputs.paketversion }}
-
-      # include-hidden-files, weil die Voreinstellung Punktdateien stillschweigend weglaesst. Beide
-      # Architekturen in einem Artefakt, je ein Unterordner (win-x64, win-arm64).
-      - uses: actions/upload-artifact@v7
-        with:
-          name: msix-nutzlast
-          path: FerrumBuild/FerrumPix/work/msix
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
-
-  msix-paket:
-    name: MSIX - Packen (Windows)
-    runs-on: windows-latest
-    needs: msix-nutzlast
-
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: msix-nutzlast
-          path: nutzlast
-
-      # NICHT aus dem Windows Kits des Laeufers: dessen Pfad traegt die SDK-Fassung, und die
-      # aendert sich ohne Vorwarnung. Das NuGet-Paket ist festgenagelt; check-updates.sh meldet,
-      # wenn es eine neuere gibt.
-      - name: makeappx bereitlegen
-        shell: pwsh
+          RID: ${{ matrix.rid }}
         run: |
-          $fassung = "10.0.28000.2957"
-          $adresse = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtools/$fassung/microsoft.windows.sdk.buildtools.$fassung.nupkg"
-          Invoke-WebRequest -Uri $adresse -OutFile sdk.zip
-          Expand-Archive -Path sdk.zip -DestinationPath sdk
-          $exe = Get-ChildItem -Path sdk\bin\*\x64\makeappx.exe | Select-Object -First 1
-          if (-not $exe) { throw "makeappx.exe steckt nicht im Paket $fassung" }
-          "MAKEAPPX=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          dotnet publish FerrumPix.vbproj \
+            -c Release \
+            -r "$RID" \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:DebugType=none \
+            -p:DebugSymbols=false \
+            -o "out/$RID"
 
-      # /o ueberschreibt ohne Rueckfrage; makeappx prueft dabei das AppxManifest.xml gegen das
-      # Schema. Je Architektur eine MSIX; fehlt eine Nutzlast, bricht der Schritt ab, statt nur
-      # die andere abzuliefern.
-      - name: Packen
-        shell: pwsh
+      - name: Package archive
+        if: ${{ steps.select.outputs.run == 'true' }}
+        env:
+          RID: ${{ matrix.rid }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path msix | Out-Null
-          foreach ($rid in @("win-x64", "win-arm64")) {
-            if (-not (Test-Path "nutzlast\$rid\AppxManifest.xml")) { throw "Nutzlast fuer $rid fehlt" }
-            & $env:MAKEAPPX pack /o /d "nutzlast\$rid" /p "msix\FerrumPix-$rid.msix"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          Get-ChildItem msix | Format-Table Name, Length
+          set -euo pipefail
+          mkdir -p dist
+          pkg_dir="FerrumPix-${VERSION}-${RID}"
+          mv "out/$RID" "$pkg_dir"
+          for extra in LICENSE THIRD-PARTY-NOTICES.txt; do
+            [ -f "$extra" ] && cp "$extra" "$pkg_dir/"
+          done
+          case "$RID" in
+            win-*)
+              command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+              zip -r "dist/${pkg_dir}.zip" "$pkg_dir"
+              ;;
+            *)
+              tar -czf "dist/${pkg_dir}.tar.gz" "$pkg_dir"
+              ;;
+          esac
+          ls -lh dist
 
-      # Von hier aus geht es von Hand ins Partner Center, beide Dateien in dieselbe Einreichung,
-      # innerhalb von drei Tagen: laenger braucht Patrick kein Artefakt (ohne Angabe 90 Tage).
       - uses: actions/upload-artifact@v7
+        if: ${{ steps.select.outputs.run == 'true' }}
         with:
-          name: FerrumPix-msix
-          path: msix/FerrumPix-*.msix
+          name: ferrumpix-${{ matrix.rid }}
+          path: dist/FerrumPix-*
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
 
-  veroeffentlichen:
-    name: Ins Release
+  release:
+    name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [pakete]
-    # Laeuft, wenn der Bau-Job gebaut hat und nicht gescheitert ist. Uebersprungen (bei "msix")
-    # zaehlt nicht als Fehler, veroeffentlicht dann aber auch nichts. !cancelled() statt always():
-    # ein Job mit always() laeuft auch nach "Cancel workflow" weiter und laesst sich nicht abbrechen.
-    if: >-
-      ${{ !cancelled()
-          && !contains(needs.*.result, 'failure')
-          && !contains(needs.*.result, 'cancelled')
-          && contains(needs.*.result, 'success') }}
+    needs: build
+    if: ${{ inputs.publish_release && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/checkout@v7
-        with:
-          repository: Bitpainter75/FerrumBuild
-          path: FerrumBuild
-          ssh-key: ${{ secrets.PACKAGING_DEPLOY_KEY }}
-          sparse-checkout: FerrumPix
-
-      # Die Skripte suchen die Anwendung ab Werk NEBEN FerrumBuild (../../FerrumPix); hier liegt
-      # FerrumBuild im Ordner der Anwendung. GITHUB_WORKSPACE aus der Shell, nicht der Ausdruck
-      # github.workspace: in einem Container-Job zeigt nur die Variable auf den Pfad darin.
-      - name: Ort der Anwendung
-        run: echo "FERRUMPIX_REPO=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-
-      - name: Werkzeuge
-        run: sudo apt-get install -y jq
-
-      # Die Artefakte der Pakete in den Bauordner, wo das Skript sie erwartet. Mit genau einem
-      # Namen: die MSIX-Artefakte duerfen nie mit hinein.
       - uses: actions/download-artifact@v8
         with:
-          path: FerrumBuild/FerrumPix/build
-          pattern: pakete
+          path: dist
+          pattern: ferrumpix-*
           merge-multiple: true
 
-      - name: Dateien
-        run: ls -la FerrumBuild/FerrumPix/build
-
-      # "alle" veroeffentlicht vollstaendig und darf eine neue Version anfangen. Ein Einzellauf
-      # traegt --partial: er ersetzt nur seine Dateien im bestehenden Release derselben Version
-      # und bricht ab, wenn die Version neu ist.
-      - name: Veroeffentlichen
-        run: |
-          if [ "$PAKETE" = "alle" ]; then
-            FerrumBuild/FerrumPix/publish-github-release.sh
-          else
-            FerrumBuild/FerrumPix/publish-github-release.sh --partial
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-
-  # Die Liste der Laeufe raeumt GitHub nicht selbst: die Artefakte verfallen nach retention-days,
-  # die Laeufe samt Protokoll bleiben stehen. Dieser Job loescht jeden ABGESCHLOSSENEN Lauf des
-  # Repos, der aelter als drei Tage ist, aus allen Workflows. Er haengt an keinem Bau-Job, damit
-  # auch ein gescheiterter Lauf aufraeumt, und der laufende ist nie abgeschlossen. Nur er bekommt
-  # "actions: write"; ein Lauf, der sich nicht loeschen laesst, haelt nichts auf.
-  aufraeumen:
-    name: Alte Laeufe loeschen
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: write
-
-    steps:
-      - name: Laeufe aelter als drei Tage loeschen
+      - name: Create or update draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          grenze="$(date -u -d '3 days ago' +%Y-%m-%d)"
-          echo "Loesche abgeschlossene Laeufe vor $grenze"
-          ids="$(gh api -X GET "repos/$REPO/actions/runs" --paginate \
-                   -f per_page=100 -f "created=<$grenze" \
-                   --jq '.workflow_runs[] | select(.status == "completed") | .id')"
-          anzahl=0
-          for id in $ids; do
-            if gh api -X DELETE "repos/$REPO/actions/runs/$id" --silent; then
-              anzahl=$((anzahl + 1))
-            else
-              echo "::warning::Lauf $id liess sich nicht loeschen"
-            fi
-          done
-          echo "Geloescht: $anzahl"
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          ls -lh dist
+          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber -R "$REPO"
+          else
+            gh release create "$tag" dist/* \
+              -R "$REPO" \
+              --draft \
+              --title "FerrumPix ${version}" \
+              --generate-notes
+          fi
