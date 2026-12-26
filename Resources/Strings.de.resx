@@ -15782,4 +15782,5 @@
   <data name="Au_erhalb_der_freigegebenen_Fotoordner_benennt_F_474d54f6" xml:space="preserve"><value>Außerhalb der freigegebenen Fotoordner benennt FerrumPix nichts um.</value></data>
   <data name="Dieser_Ordner_ist_gesch_tzt_FerrumPix_benennt_ih_34939bc5" xml:space="preserve"><value>Dieser Ordner ist geschützt. FerrumPix benennt ihn nicht um.</value></data>
   <data name="0_von_1_Dateien_sind_gesperrt_7dcd9025" xml:space="preserve"><value>{0} von {1} Dateien sind gesperrt.</value></data>
+  <data name="Editor_verlassen_35e22667" xml:space="preserve"><value>Editor verlassen</value></data>
 </root>
