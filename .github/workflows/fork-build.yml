@@ -1,0 +1,150 @@
+name: Build (Fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Which platforms to build ('all' or a single RuntimeIdentifier)"
+        type: choice
+        default: all
+        options:
+          - all
+          - linux-x64
+          - linux-arm64
+          - win-x64
+          - win-arm64
+          - osx-x64
+          - osx-arm64
+      publish_release:
+        description: "Upload built archives to a draft GitHub Release for VERSION"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.rid }})
+    if: github.repository == 'nwgat/FerrumPix'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rid:
+          - linux-x64
+          - linux-arm64
+          - win-x64
+          - win-arm64
+          - osx-x64
+          - osx-arm64
+
+    steps:
+      - uses: actions/checkout@v7
+        if: ${{ inputs.targets == 'all' || inputs.targets == matrix.rid }}
+
+      - name: Check if target is selected
+        id: select
+        run: |
+          if [ "${{ inputs.targets }}" = "all" ] || [ "${{ inputs.targets }}" = "${{ matrix.rid }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-dotnet@v6
+        if: ${{ steps.select.outputs.run == 'true' }}
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Read version
+        id: version
+        if: ${{ steps.select.outputs.run == 'true' }}
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$version" ]; then
+            echo "::error::VERSION file is empty"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore & publish
+        if: ${{ steps.select.outputs.run == 'true' }}
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          dotnet publish FerrumPix.vbproj \
+            -c Release \
+            -r "$RID" \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:DebugType=none \
+            -p:DebugSymbols=false \
+            -o "out/$RID"
+
+      - name: Package archive
+        if: ${{ steps.select.outputs.run == 'true' }}
+        env:
+          RID: ${{ matrix.rid }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          pkg_dir="FerrumPix-${VERSION}-${RID}"
+          mv "out/$RID" "$pkg_dir"
+          for extra in LICENSE THIRD-PARTY-NOTICES.txt; do
+            [ -f "$extra" ] && cp "$extra" "$pkg_dir/"
+          done
+          case "$RID" in
+            win-*)
+              command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+              zip -r "dist/${pkg_dir}.zip" "$pkg_dir"
+              ;;
+            *)
+              tar -czf "dist/${pkg_dir}.tar.gz" "$pkg_dir"
+              ;;
+          esac
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ steps.select.outputs.run == 'true' }}
+        with:
+          name: ferrumpix-${{ matrix.rid }}
+          path: dist/FerrumPix-*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: build
+    if: ${{ github.repository == 'nwgat/FerrumPix' && inputs.publish_release && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: ferrumpix-*
+          merge-multiple: true
+
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          ls -lh dist
+          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber -R "$REPO"
+          else
+            gh release create "$tag" dist/* \
+              -R "$REPO" \
+              --draft \
+              --title "FerrumPix ${version}" \
+              --generate-notes
+          fi
