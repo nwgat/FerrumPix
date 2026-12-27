@@ -12019,12 +12019,13 @@ Namespace ViewModels
                 ToList()
             If folders.Count = 0 Then Return
 
+            Dim extensions As New HashSet(Of String)(_imageExtensions, StringComparer.OrdinalIgnoreCase)
             Dim ignored = Task.Run(
                 Sub()
                     For Each folderItem In folders
                         If token.IsCancellationRequested OrElse Not _showFolderThumbnails Then Return
                         Try
-                            Dim coverPath = FindFolderCoverImage(folderItem.FilePath, _imageExtensions, token)
+                            Dim coverPath = FindFolderCoverImage(folderItem.FilePath, extensions, token)
                             If String.IsNullOrEmpty(coverPath) OrElse token.IsCancellationRequested Then Continue For
                             Dim bmp = LoadFolderCoverBitmap(coverPath, token)
                             If bmp Is Nothing Then Continue For
