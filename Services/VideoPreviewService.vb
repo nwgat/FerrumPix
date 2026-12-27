@@ -75,7 +75,7 @@ Namespace Services
                 SetOption(handle, "sub-auto", "no")
                 SetOption(handle, "pause", "yes")
                 SetOption(handle, "keep-open", "yes")
-                SetOption(handle, "hwdec", "no")
+                ApplyThumbnailHwdec(handle)
                 SetOption(handle, "vo", "null")
                 ' DIE STELLE STEHT VOR DEM LADEN FEST, nicht als Sprung danach. mpv meldet
                 ' PLAYBACK_RESTART schon fuer den Anfang des Films; ein "seek" nach FileLoaded fing
@@ -208,10 +208,35 @@ Namespace Services
         End Function
 
         Private Shared Sub SetOption(handle As IntPtr, name As String, value As String)
+            Dim result = TrySetOption(handle, name, value)
+            If result < 0 Then Throw New InvalidOperationException($"libmpv option {name} fehlgeschlagen ({result}).")
+        End Sub
+
+        Private Shared Function TrySetOption(handle As IntPtr, name As String, value As String) As Integer
             Using namePtr = New Utf8String(name), valuePtr = New Utf8String(value)
-                Dim result = MpvInterop.SetOptionString(handle, namePtr.Pointer, valuePtr.Pointer)
-                If result < 0 Then Throw New InvalidOperationException($"libmpv option {name} fehlgeschlagen ({result}).")
+                Return MpvInterop.SetOptionString(handle, namePtr.Pointer, valuePtr.Pointer)
             End Using
+        End Function
+
+        Private Shared Sub ApplyThumbnailHwdec(handle As IntPtr)
+            Dim enabled = False
+            Try
+                enabled = AppSettingsService.Load().VideoHardwareAcceleration
+            Catch
+                enabled = False
+            End Try
+            If Not enabled Then
+                SetOption(handle, "hwdec", "no")
+                Return
+            End If
+            Dim preferred = MpvPlayer.PreferredHwdecOption(usesRenderSurface:=True, isLinux:=OperatingSystem.IsLinux())
+            If TrySetOption(handle, "hwdec", preferred) = MpvInterop.ErrorOptionError Then
+                If TrySetOption(handle, "hwdec", MpvPlayer.FallbackHwdecOption(usesRenderSurface:=True)) < 0 Then
+                    SetOption(handle, "hwdec", "no")
+                    Return
+                End If
+            End If
+            TrySetOption(handle, "hwdec-codecs", "all")
         End Sub
 
         Private Shared Function Command(handle As IntPtr, ParamArray args As String()) As Integer

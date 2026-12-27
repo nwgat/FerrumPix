@@ -40,6 +40,7 @@ Namespace Services
         Private Const PropVid As ULong = 5UL
         Private Const PropVoConfigured As ULong = 6UL
         Private Const PropVideoOutRotate As ULong = 7UL
+        Private Const PropHwdecCurrent As ULong = 8UL
 
         ''' <summary>MPV_ERROR_VO_INIT_FAILED (client.h): die Bildausgabe liess sich nicht aufbauen.</summary>
         Friend Const MpvErrorVoInitFailed As Integer = -15
@@ -792,12 +793,12 @@ Namespace Services
                     ' dabei ZURÜCKKOPIEREN - ein Einzelbild, das auf der Grafikkarte liegen bleibt,
                     ' kann der Software-Zeichner nicht lesen.
                     SetOptionStringRaw("vo", "libmpv")
-                    SetOptionStringRaw("hwdec", If(_enableHardwareAcceleration, "auto-copy", "no"))
+                    ApplyHardwareDecodingOption(_enableHardwareAcceleration, usesRenderSurface:=True)
                     ' Im Browser kein Ton: er kaeme aus dem Lautsprecher des Rechners, auf dem
                     ' FerrumPix laeuft, nicht aus dem Geraet, an dem jemand zusieht.
                     If BrowserBridge.IsActive Then SetOptionStringRaw("ao", "null")
                 Else
-                    SetOptionStringRaw("hwdec", If(_enableHardwareAcceleration, "auto-safe", "no"))
+                    ApplyHardwareDecodingOption(_enableHardwareAcceleration, usesRenderSurface:=False)
                     If OperatingSystem.IsLinux() Then
                         SetOptionStringRaw("vo", "gpu")
                         ' Erst EGL, dann GLX: mpv probiert die Liste der Reihe nach und nimmt den
@@ -835,6 +836,9 @@ Namespace Services
                 ' Ob die Bildausgabe steht: erst danach darf die native Flaeche fuer das Standbild
                 ' aus dem Fenster (siehe VideoOutputConfiguredChanged).
                 ObservePropertyRaw(PropVoConfigured, "vo-configured", MpvInterop.MpvFormat.Flag)
+                If _enableHardwareAcceleration Then
+                    ObservePropertyRaw(PropHwdecCurrent, "hwdec-current", MpvInterop.MpvFormat.String)
+                End If
 
                 Dim muted As Boolean
                 SyncLock _syncRoot
@@ -1084,6 +1088,13 @@ Namespace Services
                         rotation = CInt(Marshal.ReadInt64(prop.Data) Mod 360L)
                     End If
                     _renderer?.SetVideoRotation(rotation)
+                Case PropHwdecCurrent
+                    If prop.Format <> MpvInterop.MpvFormat.String OrElse prop.Data = IntPtr.Zero Then Return
+                    Dim textPtr = Marshal.ReadIntPtr(prop.Data)
+                    Dim hwdec = If(textPtr = IntPtr.Zero, "", Marshal.PtrToStringUTF8(textPtr))
+                    If Not String.IsNullOrEmpty(hwdec) Then
+                        DiagnosticLogService.LogAlways("VideoPlayback.Weg", $"Hardware-Decodierung: {hwdec}")
+                    End If
             End Select
         End Sub
 
@@ -1164,6 +1175,35 @@ Namespace Services
                 Return MpvInterop.SetOptionString(_handle, namePtr.Pointer, valuePtr.Pointer)
             End Using
         End Function
+
+        ''' <summary>Bevorzugte mpv-hwdec-Liste. Unter Linux wird VA-API vorgezogen (AMD VCN auf
+        ''' Ryzen AI 365 / Radeon 880M und Radeon RX 9070 XT), um bekannte Vulkan-Decode-Bildfehler
+        ''' unter Mesa/FFmpeg zu umgehen; bei fehlendem VA-API faellt mpv auf auto-safe bzw. auto-copy zurueck.</summary>
+        Friend Shared Function PreferredHwdecOption(usesRenderSurface As Boolean, isLinux As Boolean) As String
+            If usesRenderSurface Then Return If(isLinux, "vaapi-copy,auto-copy", "auto-copy")
+            Return If(isLinux, "vaapi,vaapi-copy,auto-safe", "auto-safe")
+        End Function
+
+        ''' <summary>Sicherer Rueckfall, falls eine aeltere libmpv die kommagetrennte Liste ablehnt.</summary>
+        Friend Shared Function FallbackHwdecOption(usesRenderSurface As Boolean) As String
+            Return If(usesRenderSurface, "auto-copy", "auto-safe")
+        End Function
+
+        Private Sub ApplyHardwareDecodingOption(enabled As Boolean, usesRenderSurface As Boolean)
+            If Not enabled Then
+                SetOptionStringRaw("hwdec", "no")
+                Return
+            End If
+            Dim preferred = PreferredHwdecOption(usesRenderSurface, OperatingSystem.IsLinux())
+            If TrySetOptionStringRaw("hwdec", preferred) = MpvInterop.ErrorOptionError Then
+                Dim fallback = FallbackHwdecOption(usesRenderSurface)
+                SetOptionStringRaw("hwdec", fallback)
+                DiagnosticLogService.LogAlways("VideoPlayback.Weg", $"hwdec={preferred} nicht unterstuetzt, Rueckfall auf {fallback}")
+            End If
+            ' Alle Codecs freigeben, damit AV1, VP9 und 10-Bit-HEVC auf VCN 4.0.5 / 5.0 nicht am
+            ' Standardfilter einer aelteren libmpv scheitern.
+            TrySetOptionStringRaw("hwdec-codecs", "all")
+        End Sub
 
         Private Sub SetPropertyStringRaw(name As String, value As String)
             Using namePtr = New Utf8String(name), valuePtr = New Utf8String(value)
