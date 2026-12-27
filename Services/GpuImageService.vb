@@ -378,8 +378,9 @@ Namespace Services
 
         ''' <summary>Welche Karte die Bildbearbeitung bekommen soll. Die Wahl aus den Einstellungen
         ''' (Schluessel "vvvv:dddd:steckplatz" der Modelle) zuerst ueber den Steckplatz, sonst ueber
-        ''' Hersteller und Modell; ohne Wahl oder ohne Treffer die erste Karte, die das Bild NICHT
-        ''' ausgibt, wie die Vorauswahl der Modelle, die die eigene Karte bevorzugt.</summary>
+        ''' Hersteller und Modell; ohne Wahl oder ohne Treffer eine als eigene Grafikkarte bekannte
+        ''' Karte, bevor auf die erste Karte ohne boot_vga ausgewichen wird (so bleibt ein Desktop,
+        ''' dessen Bildschirm an der RX 9070 XT haengt, nicht aus Versehen auf der eingebauten GPU).</summary>
         Friend Shared Function PickOffloadCard(cards As IList(Of DrmCard), chosenKey As String) As DrmCard
             If cards Is Nothing OrElse cards.Count = 0 Then Return Nothing
             Dim parts = If(chosenKey, "").Split(":"c, 3)
@@ -396,6 +397,8 @@ Namespace Services
                     If byId IsNot Nothing Then Return byId
                 End If
             End If
+            Dim knownDiscrete = cards.FirstOrDefault(Function(c) GpuAccelerationService.TryGetKnownIsDiscrete(c.VendorId, c.DeviceId).GetValueOrDefault())
+            If knownDiscrete IsNot Nothing Then Return knownDiscrete
             Return cards.FirstOrDefault(Function(c) Not c.BootVga)
         End Function
 

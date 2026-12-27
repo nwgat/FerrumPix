@@ -1170,9 +1170,12 @@ Namespace Services
         ''' GT2"), es ist also die Grafik im Prozessor; die Intel-Karten fuer sich (DG1, DG2/Arc)
         ''' stehen bewusst nicht darin. Die NVIDIA-Eintraege sind GeForce-Chips (GP106M, GA106M),
         ''' und die Laufzeit selbst fuehrt unter Linux jede NVIDIA-Karte als eigene Karte.
-        ''' AMD-Nummern fehlen, weil pci.ids bei den Prozessoren mit Grafik oft nur den Codenamen
-        ''' ohne Verkaufsnamen nennt ("Phoenix1", "Barcelo").</summary>
+        ''' Aus der AMD-Reihe stehen hier die geprueften Strix-Point-APU (Radeon 880M / 890M,
+        ''' eingebaut) und die Navi-48-Karte Radeon RX 9070 XT (eigene Karte); uebrige AMD-Nummern
+        ''' fehlen bewusst, weil pci.ids bei vielen APUs nur den Codenamen nennt.</summary>
         Friend Shared ReadOnly KnownDevices As New Dictionary(Of String, KnownDevice)(StringComparer.OrdinalIgnoreCase) From {
+            {"1002:150e", New KnownDevice("AMD Radeon 880M / 890M", False)},
+            {"1002:7550", New KnownDevice("AMD Radeon RX 9070 XT", True)},
             {"8086:5912", New KnownDevice("Intel HD Graphics 630", False)},
             {"8086:591b", New KnownDevice("Intel HD Graphics 630", False)},
             {"8086:5916", New KnownDevice("Intel HD Graphics 620", False)},
@@ -1199,6 +1202,14 @@ Namespace Services
             {"10de:2560", New KnownDevice("NVIDIA GeForce RTX 3060 Mobile / Max-Q", True)},
             {"10de:25a0", New KnownDevice("NVIDIA GeForce RTX 3050 Ti Mobile", True)}
         }
+
+        ''' <summary>Gibt fuer eine bekannte Karte zurueck, ob sie eine eigene Grafikkarte ist; Nothing,
+        ''' wenn sie nicht in <see cref="KnownDevices"/> steht.</summary>
+        Friend Shared Function TryGetKnownIsDiscrete(vendorId As Integer, deviceId As Integer) As Boolean?
+            Dim known As KnownDevice = Nothing
+            If KnownDevices.TryGetValue($"{vendorId:x4}:{deviceId:x4}", known) Then Return known.IsDiscrete
+            Return Nothing
+        End Function
 
         ''' <summary>Den Modellnamen zu Hersteller- und Geraetenummer nachschlagen.
         '''
